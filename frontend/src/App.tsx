@@ -26,6 +26,13 @@ interface SystemResources {
   disks: DiskUsage[]
 }
 
+interface Container {
+  id: string
+  name: string
+  image: string
+  status: string
+}
+
 function formatBytes(bytes: number): string {
   const gb = bytes / 1024 ** 3
   return `${gb.toFixed(1)} GB`
@@ -40,16 +47,19 @@ function formatUptime(seconds: number): string {
 function App() {
   const [info, setInfo] = useState<SystemInfo | null>(null)
   const [resources, setResources] = useState<SystemResources | null>(null)
+  const [containers, setContainers] = useState<Container[] | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     Promise.all([
       fetch(`${API_URL}/api/system/info`).then((r) => r.json()),
       fetch(`${API_URL}/api/system/resources`).then((r) => r.json()),
+      fetch(`${API_URL}/api/docker/containers`).then((r) => r.json()),
     ])
-      .then(([infoData, resourcesData]) => {
+      .then(([infoData, resourcesData, containersData]) => {
         setInfo(infoData)
         setResources(resourcesData)
+        setContainers(containersData)
       })
       .catch(() => setError('Failed to reach backend'))
   }, [])
@@ -72,7 +82,7 @@ function App() {
       )}
 
       {resources && (
-        <div className="bg-neutral-900 rounded-lg p-4">
+        <div className="bg-neutral-900 rounded-lg p-4 mb-4">
           <h2 className="text-lg font-medium mb-2">Resources</h2>
           <p>CPU: {resources.cpu_usage.toFixed(1)}%</p>
           <p>
@@ -88,6 +98,21 @@ function App() {
               {disk.mount_point} ({disk.name}):{' '}
               {formatBytes(disk.total_space - disk.available_space)} / {formatBytes(disk.total_space)}
             </p>
+          ))}
+        </div>
+      )}
+
+      {containers && (
+        <div className="bg-neutral-900 rounded-lg p-4">
+          <h2 className="text-lg font-medium mb-2">Containers</h2>
+          {containers.length === 0 && <p className="text-neutral-400">No containers</p>}
+          {containers.map((c) => (
+            <div key={c.id} className="border-b border-neutral-800 py-2 last:border-none">
+              <p className="font-medium">{c.name}</p>
+              <p className="text-sm text-neutral-400">
+                {c.image} — {c.status}
+              </p>
+            </div>
           ))}
         </div>
       )}
