@@ -1,6 +1,8 @@
-use axum::{http::StatusCode, routing::get, Json, Router};
-use bollard::query_parameters::ListContainersOptionsBuilder;
+use axum::{extract::Path, http::StatusCode, routing::get, Json, Router};
+use bollard::container::LogOutput;
+use bollard::query_parameters::{ListContainersOptionsBuilder, LogsOptionsBuilder};
 use bollard::Docker;
+use futures_util::stream::StreamExt;
 use serde::Serialize;
 use std::collections::HashSet;
 use sysinfo::{Disks, System};
@@ -136,6 +138,35 @@ async fn docker_containers() -> Result<Json<Vec<ContainerSummary>>, (StatusCode,
     Ok(Json(result))
 }
 
+async fn container_logs(
+    Path(id): Path<String>,
+) -> Result<Json<Vec<String>>, (StatusCode, String)> {
+    let docker = Docker::connect_with_socket_defaults()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let options = LogsOptionsBuilder::default()
+        .stdout(true)
+        .stderr(true)
+        .tail("100")
+        .build();
+
+    let mut stream = docker.logs(&id, Some(options));
+    let mut lines = Vec::new();
+
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(output) => lines.extend(format_log_lines(output)),
+            Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        }
+    }
+
+    Ok(Json(lines))
+}
+
+fn format_log_lines(output: LogOutput) -> Vec<String> {
+    output.to_string().lines().map(|l| l.to_string()).collect()
+}
+
 #[tokio::main]
 async fn main() {
     let app = Router::new()
@@ -143,6 +174,7 @@ async fn main() {
         .route("/api/system/info", get(system_info))
         .route("/api/system/resources", get(system_resources))
         .route("/api/docker/containers", get(docker_containers))
+        .route("/api/docker/containers/:id/logs", get(container_logs))
         .layer(CorsLayer::permissive());
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
