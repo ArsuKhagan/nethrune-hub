@@ -1,6 +1,14 @@
-use axum::{extract::Path, http::StatusCode, routing::get, Json, Router};
+use axum::{
+    extract::Path,
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
 use bollard::container::LogOutput;
-use bollard::query_parameters::{ListContainersOptionsBuilder, LogsOptionsBuilder};
+use bollard::query_parameters::{
+    ListContainersOptionsBuilder, LogsOptionsBuilder, StartContainerOptions,
+    StopContainerOptionsBuilder,
+};
 use bollard::Docker;
 use futures_util::stream::StreamExt;
 use serde::Serialize;
@@ -167,6 +175,32 @@ fn format_log_lines(output: LogOutput) -> Vec<String> {
     output.to_string().lines().map(|l| l.to_string()).collect()
 }
 
+async fn start_container(Path(id): Path<String>) -> Result<StatusCode, (StatusCode, String)> {
+    let docker = Docker::connect_with_socket_defaults()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    docker
+        .start_container(&id, None::<StartContainerOptions>)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(StatusCode::OK)
+}
+
+async fn stop_container(Path(id): Path<String>) -> Result<StatusCode, (StatusCode, String)> {
+    let docker = Docker::connect_with_socket_defaults()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let options = StopContainerOptionsBuilder::default().build();
+
+    docker
+        .stop_container(&id, Some(options))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(StatusCode::OK)
+}
+
 #[tokio::main]
 async fn main() {
     let app = Router::new()
@@ -175,6 +209,8 @@ async fn main() {
         .route("/api/system/resources", get(system_resources))
         .route("/api/docker/containers", get(docker_containers))
         .route("/api/docker/containers/:id/logs", get(container_logs))
+        .route("/api/docker/containers/:id/start", post(start_container))
+        .route("/api/docker/containers/:id/stop", post(stop_container))
         .layer(CorsLayer::permissive());
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
