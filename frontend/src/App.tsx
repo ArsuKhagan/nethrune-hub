@@ -50,6 +50,10 @@ function App() {
   const [containers, setContainers] = useState<Container[] | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [logs, setLogs] = useState<string[] | null>(null)
+  const [logsLoading, setLogsLoading] = useState(false)
+
   useEffect(() => {
     Promise.all([
       fetch(`${API_URL}/api/system/info`).then((r) => r.json()),
@@ -63,6 +67,24 @@ function App() {
       })
       .catch(() => setError('Failed to reach backend'))
   }, [])
+
+  function toggleContainer(id: string) {
+    if (expandedId === id) {
+      setExpandedId(null)
+      setLogs(null)
+      return
+    }
+
+    setExpandedId(id)
+    setLogs(null)
+    setLogsLoading(true)
+
+    fetch(`${API_URL}/api/docker/containers/${id}/logs`)
+      .then((r) => r.json())
+      .then((data) => setLogs(data))
+      .catch(() => setLogs(['Failed to load logs']))
+      .finally(() => setLogsLoading(false))
+  }
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 p-8">
@@ -108,10 +130,30 @@ function App() {
           {containers.length === 0 && <p className="text-neutral-400">No containers</p>}
           {containers.map((c) => (
             <div key={c.id} className="border-b border-neutral-800 py-2 last:border-none">
-              <p className="font-medium">{c.name}</p>
-              <p className="text-sm text-neutral-400">
-                {c.image} — {c.status}
-              </p>
+              <button
+                onClick={() => toggleContainer(c.id)}
+                className="w-full text-left cursor-pointer"
+              >
+                <p className="font-medium">{c.name}</p>
+                <p className="text-sm text-neutral-400">
+                  {c.image} — {c.status}
+                </p>
+              </button>
+
+              {expandedId === c.id && (
+                <div className="mt-2 bg-neutral-950 rounded p-3 max-h-64 overflow-y-auto">
+                  {logsLoading && <p className="text-neutral-400 text-sm">Loading logs...</p>}
+                  {!logsLoading && logs && logs.length === 0 && (
+                    <p className="text-neutral-400 text-sm">No logs</p>
+                  )}
+                  {!logsLoading &&
+                    logs?.map((line, i) => (
+                      <p key={i} className="text-xs font-mono text-neutral-300 whitespace-pre-wrap">
+                        {line}
+                      </p>
+                    ))}
+                </div>
+              )}
             </div>
           ))}
         </div>
