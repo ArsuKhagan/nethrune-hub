@@ -44,6 +44,10 @@ function formatUptime(seconds: number): string {
   return `${hours}h ${minutes}m`
 }
 
+function isRunning(status: string): boolean {
+  return status.startsWith('Up')
+}
+
 function App() {
   const [info, setInfo] = useState<SystemInfo | null>(null)
   const [resources, setResources] = useState<SystemResources | null>(null)
@@ -54,16 +58,24 @@ function App() {
   const [logs, setLogs] = useState<string[] | null>(null)
   const [logsLoading, setLogsLoading] = useState(false)
 
+  const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({})
+  const [actionError, setActionError] = useState<Record<string, string>>({})
+
+  function fetchContainers() {
+    return fetch(`${API_URL}/api/docker/containers`)
+      .then((r) => r.json())
+      .then((data) => setContainers(data))
+  }
+
   useEffect(() => {
     Promise.all([
       fetch(`${API_URL}/api/system/info`).then((r) => r.json()),
       fetch(`${API_URL}/api/system/resources`).then((r) => r.json()),
-      fetch(`${API_URL}/api/docker/containers`).then((r) => r.json()),
+      fetchContainers(),
     ])
-      .then(([infoData, resourcesData, containersData]) => {
+      .then(([infoData, resourcesData]) => {
         setInfo(infoData)
         setResources(resourcesData)
-        setContainers(containersData)
       })
       .catch(() => setError('Failed to reach backend'))
   }, [])
@@ -84,6 +96,25 @@ function App() {
       .then((data) => setLogs(data))
       .catch(() => setLogs(['Failed to load logs']))
       .finally(() => setLogsLoading(false))
+  }
+
+  function handleAction(id: string, action: 'start' | 'stop') {
+    setActionLoading((prev) => ({ ...prev, [id]: true }))
+    setActionError((prev) => {
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+
+    fetch(`${API_URL}/api/docker/containers/${id}/${action}`, { method: 'POST' })
+      .then((r) => {
+        if (!r.ok) throw new Error(`Failed to ${action} container`)
+        return fetchContainers()
+      })
+      .catch(() =>
+        setActionError((prev) => ({ ...prev, [id]: `Failed to ${action} container` })),
+      )
+      .finally(() => setActionLoading((prev) => ({ ...prev, [id]: false })))
   }
 
   return (
@@ -128,34 +159,66 @@ function App() {
         <div className="bg-neutral-900 rounded-lg p-4">
           <h2 className="text-lg font-medium mb-2">Containers</h2>
           {containers.length === 0 && <p className="text-neutral-400">No containers</p>}
-          {containers.map((c) => (
-            <div key={c.id} className="border-b border-neutral-800 py-2 last:border-none">
-              <button
-                onClick={() => toggleContainer(c.id)}
-                className="w-full text-left cursor-pointer"
-              >
-                <p className="font-medium">{c.name}</p>
-                <p className="text-sm text-neutral-400">
-                  {c.image} — {c.status}
-                </p>
-              </button>
+          {containers.map((c) => {
+            const running = isRunning(c.status)
+            const loading = actionLoading[c.id] ?? false
 
-              {expandedId === c.id && (
-                <div className="mt-2 bg-neutral-950 rounded p-3 max-h-64 overflow-y-auto">
-                  {logsLoading && <p className="text-neutral-400 text-sm">Loading logs...</p>}
-                  {!logsLoading && logs && logs.length === 0 && (
-                    <p className="text-neutral-400 text-sm">No logs</p>
-                  )}
-                  {!logsLoading &&
-                    logs?.map((line, i) => (
-                      <p key={i} className="text-xs font-mono text-neutral-300 whitespace-pre-wrap">
-                        {line}
-                      </p>
-                    ))}
+            return (
+              <div key={c.id} className="border-b border-neutral-800 py-2 last:border-none">
+                <div className="flex items-center justify-between gap-4">
+                  <button
+                    onClick={() => toggleContainer(c.id)}
+                    className="flex-1 text-left cursor-pointer"
+                  >
+                    <p className="font-medium">{c.name}</p>
+                    <p className="text-sm text-neutral-400">
+                      {c.image} — {c.status}
+                    </p>
+                  </button>
+
+                  <div className="flex gap-2 shrink-0">
+                    {!running && (
+                      <button
+                        onClick={() => handleAction(c.id, 'start')}
+                        disabled={loading}
+                        className="px-3 py-1 text-sm rounded bg-green-700 hover:bg-green-600 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {loading ? '...' : 'Start'}
+                      </button>
+                    )}
+                    {running && (
+                      <button
+                        onClick={() => handleAction(c.id, 'stop')}
+                        disabled={loading}
+                        className="px-3 py-1 text-sm rounded bg-red-700 hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {loading ? '...' : 'Stop'}
+                      </button>
+                    )}
+                  </div>
                 </div>
-              )}
-            </div>
-          ))}
+
+                {actionError[c.id] && (
+                  <p className="text-red-400 text-sm mt-1">{actionError[c.id]}</p>
+                )}
+
+                {expandedId === c.id && (
+                  <div className="mt-2 bg-neutral-950 rounded p-3 max-h-64 overflow-y-auto">
+                    {logsLoading && <p className="text-neutral-400 text-sm">Loading logs...</p>}
+                    {!logsLoading && logs && logs.length === 0 && (
+                      <p className="text-neutral-400 text-sm">No logs</p>
+                    )}
+                    {!logsLoading &&
+                      logs?.map((line, i) => (
+                        <p key={i} className="text-xs font-mono text-neutral-300 whitespace-pre-wrap">
+                          {line}
+                        </p>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )
+          })}
         </div>
       )}
     </div>
