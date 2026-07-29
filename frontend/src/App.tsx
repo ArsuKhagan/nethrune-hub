@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8080'
+const REFRESH_INTERVAL_MS = 5000
 
 interface SystemInfo {
   hostname: string
@@ -61,23 +62,25 @@ function App() {
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({})
   const [actionError, setActionError] = useState<Record<string, string>>({})
 
-  function fetchContainers() {
-    return fetch(`${API_URL}/api/docker/containers`)
-      .then((r) => r.json())
-      .then((data) => setContainers(data))
+  function fetchDashboard() {
+    return Promise.all([
+      fetch(`${API_URL}/api/system/info`).then((r) => r.json()),
+      fetch(`${API_URL}/api/system/resources`).then((r) => r.json()),
+      fetch(`${API_URL}/api/docker/containers`).then((r) => r.json()),
+    ])
+      .then(([infoData, resourcesData, containersData]) => {
+        setInfo(infoData)
+        setResources(resourcesData)
+        setContainers(containersData)
+        setError(null)
+      })
+      .catch(() => setError('Failed to reach backend'))
   }
 
   useEffect(() => {
-    Promise.all([
-      fetch(`${API_URL}/api/system/info`).then((r) => r.json()),
-      fetch(`${API_URL}/api/system/resources`).then((r) => r.json()),
-      fetchContainers(),
-    ])
-      .then(([infoData, resourcesData]) => {
-        setInfo(infoData)
-        setResources(resourcesData)
-      })
-      .catch(() => setError('Failed to reach backend'))
+    fetchDashboard()
+    const interval = setInterval(fetchDashboard, REFRESH_INTERVAL_MS)
+    return () => clearInterval(interval)
   }, [])
 
   function toggleContainer(id: string) {
@@ -109,7 +112,7 @@ function App() {
     fetch(`${API_URL}/api/docker/containers/${id}/${action}`, { method: 'POST' })
       .then((r) => {
         if (!r.ok) throw new Error(`Failed to ${action} container`)
-        return fetchContainers()
+        return fetchDashboard()
       })
       .catch(() =>
         setActionError((prev) => ({ ...prev, [id]: `Failed to ${action} container` })),
