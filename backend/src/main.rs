@@ -15,6 +15,9 @@ use serde::Serialize;
 use std::collections::HashSet;
 use sysinfo::{Disks, System};
 use tower_http::cors::CorsLayer;
+use axum::extract::Query;
+use serde::Deserialize;
+use std::path::PathBuf;
 
 #[derive(Serialize)]
 struct SystemInfo {
@@ -201,6 +204,58 @@ async fn stop_container(Path(id): Path<String>) -> Result<StatusCode, (StatusCod
     Ok(StatusCode::OK)
 }
 
+#[derive(Deserialize)]
+struct FilesQuery {
+    path: String,
+}
+
+#[derive(Serialize)]
+struct FileEntry {
+    name: String,
+    #[serde(rename = "type")]
+    entry_type: String,
+    size: Option<u64>,
+    modified: u64,
+}
+
+async fn list_files(
+    Query(params): Query<FilesQuery>,
+) -> Result<Json<Vec<FileEntry>>, (StatusCode, String)> {
+    let path = PathBuf::from(&params.path);
+
+    if !path.is_dir() {
+        return Err((StatusCode::BAD_REQUEST, "Path is not a directory".to_string()));
+    }
+
+    let entries = std::fs::read_dir(&path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut result = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let metadata = entry
+            .metadata()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let is_dir = metadata.is_dir();
+
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        result.push(FileEntry {
+            name: entry.file_name().to_string_lossy().to_string(),
+            entry_type: if is_dir { "directory".to_string() } else { "file".to_string() },
+            size: if is_dir { None } else { Some(metadata.len()) },
+            modified,
+        });
+    }
+
+    Ok(Json(result))
+}
+
 #[tokio::main]
 async fn main() {
     let app = Router::new()
@@ -211,6 +266,7 @@ async fn main() {
         .route("/api/docker/containers/:id/logs", get(container_logs))
         .route("/api/docker/containers/:id/start", post(start_container))
         .route("/api/docker/containers/:id/stop", post(stop_container))
+        .route("/api/files", get(list_files))
         .layer(CorsLayer::permissive());
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
