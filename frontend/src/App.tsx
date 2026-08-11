@@ -1,28 +1,9 @@
 import { useEffect, useState } from 'react'
 
-// === ДОБАВЛЕНО ДЛЯ ИСПРАВЛЕНИЯ ОШИБОК ===
-const ROOT_PATH = '/'
-
-interface FileEntry {
-  name: string
-  type: 'directory' | 'file'
-}
-
-function joinPath(parent: string, child: string): string {
-  if (parent === '/') return `/${child}`
-  return `${parent}/${child}`
-}
-
-function parentPath(path: string): string {
-  if (path === '/' || !path) return '/'
-  const parts = path.split('/').filter(Boolean)
-  parts.pop()
-  return '/' + parts.join('/')
-}
-// =======================================
-
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8080'
 const REFRESH_INTERVAL_MS = 5000
+const ROOT_PATH = '/'
+const VIEWABLE_EXTENSIONS = ['txt', 'md', 'json', 'yaml', 'yml', 'toml', 'log', 'conf', 'env']
 
 interface SystemInfo {
   hostname: string
@@ -55,6 +36,13 @@ interface Container {
   status: string
 }
 
+interface FileEntry {
+  name: string
+  type: 'file' | 'directory'
+  size: number | null
+  modified: number
+}
+
 function formatBytes(bytes: number): string {
   const gb = bytes / 1024 ** 3
   return `${gb.toFixed(1)} GB`
@@ -68,6 +56,38 @@ function formatUptime(seconds: number): string {
 
 function isRunning(status: string): boolean {
   return status.startsWith('Up')
+}
+
+function joinPath(base: string, name: string): string {
+  return base.endsWith('/') ? `${base}${name}` : `${base}/${name}`
+}
+
+function parentPath(path: string): string {
+  if (path === ROOT_PATH) return ROOT_PATH
+  const trimmed = path.endsWith('/') ? path.slice(0, -1) : path
+  const idx = trimmed.lastIndexOf('/')
+  if (idx <= 0) return ROOT_PATH
+  return trimmed.slice(0, idx)
+}
+
+function formatFileSize(bytes: number | null): string {
+  if (bytes === null) return ''
+  if (bytes < 1024) return `${bytes} B`
+  const kb = bytes / 1024
+  if (kb < 1024) return `${kb.toFixed(1)} KB`
+  const mb = kb / 1024
+  if (mb < 1024) return `${mb.toFixed(1)} MB`
+  return `${(mb / 1024).toFixed(1)} GB`
+}
+
+function formatModified(seconds: number): string {
+  return new Date(seconds * 1000).toLocaleString()
+}
+
+function isViewable(name: string): boolean {
+  if (name === '.env') return true
+  const ext = name.split('.').pop()?.toLowerCase() ?? ''
+  return VIEWABLE_EXTENSIONS.includes(ext)
 }
 
 function App() {
@@ -87,6 +107,11 @@ function App() {
   const [files, setFiles] = useState<FileEntry[] | null>(null)
   const [filesLoading, setFilesLoading] = useState(false)
   const [filesError, setFilesError] = useState<string | null>(null)
+
+  const [viewingFile, setViewingFile] = useState<string | null>(null)
+  const [fileContent, setFileContent] = useState<string | null>(null)
+  const [fileContentLoading, setFileContentLoading] = useState(false)
+  const [fileContentError, setFileContentError] = useState<string | null>(null)
 
   function fetchDashboard() {
     return Promise.all([
@@ -118,22 +143,16 @@ function App() {
   }
 
   useEffect(() => {
-    fetchFiles(currentPath)
-  }, [currentPath])
-
-  function openDirectory(name: string) {
-    setCurrentPath((prev) => joinPath(prev, name))
-  }
-
-  function goBack() {
-    setCurrentPath((prev) => parentPath(prev))
-  }
-
-  useEffect(() => {
     fetchDashboard()
     const interval = setInterval(fetchDashboard, REFRESH_INTERVAL_MS)
     return () => clearInterval(interval)
   }, [])
+
+  useEffect(() => {
+    fetchFiles(currentPath)
+    setViewingFile(null)
+    setFileContent(null)
+  }, [currentPath])
 
   function toggleContainer(id: string) {
     if (expandedId === id) {
@@ -170,6 +189,38 @@ function App() {
         setActionError((prev) => ({ ...prev, [id]: `Failed to ${action} container` })),
       )
       .finally(() => setActionLoading((prev) => ({ ...prev, [id]: false })))
+  }
+
+  function openDirectory(name: string) {
+    setCurrentPath((prev) => joinPath(prev, name))
+  }
+
+  function goBack() {
+    setCurrentPath((prev) => parentPath(prev))
+  }
+
+  function openFile(name: string) {
+    const path = joinPath(currentPath, name)
+
+    if (viewingFile === path) {
+      setViewingFile(null)
+      setFileContent(null)
+      return
+    }
+
+    setViewingFile(path)
+    setFileContent(null)
+    setFileContentError(null)
+    setFileContentLoading(true)
+
+    fetch(`${API_URL}/api/files/content?path=${encodeURIComponent(path)}`)
+      .then((r) => {
+        if (!r.ok) throw new Error('Failed to load file')
+        return r.json()
+      })
+      .then((data) => setFileContent(data.content))
+      .catch(() => setFileContentError('Failed to load file'))
+      .finally(() => setFileContentLoading(false))
   }
 
   return (
@@ -211,7 +262,7 @@ function App() {
       )}
 
       {containers && (
-        <div className="bg-neutral-900 rounded-lg p-4">
+        <div className="bg-neutral-900 rounded-lg p-4 mb-4">
           <h2 className="text-lg font-medium mb-2">Containers</h2>
           {containers.length === 0 && <p className="text-neutral-400">No containers</p>}
           {containers.map((c) => {
@@ -279,22 +330,79 @@ function App() {
 
       <div className="bg-neutral-900 rounded-lg p-4">
         <h2 className="text-lg font-medium mb-2">File Browser</h2>
+
         <div className="flex items-center gap-2 mb-3">
-          <button onClick={goBack} disabled={currentPath === ROOT_PATH || filesLoading}>
+          <button
+            onClick={goBack}
+            disabled={currentPath === ROOT_PATH || filesLoading}
+            className="px-3 py-1 text-sm rounded bg-neutral-700 hover:bg-neutral-600 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
             Back
           </button>
           <p className="text-sm text-neutral-400 font-mono truncate">{currentPath}</p>
         </div>
-        {filesLoading && <p>Loading...</p>}
-        {filesError && <p className="text-red-400">{filesError}</p>}
-        {files?.length === 0 && <p>Empty directory</p>}
-        {files?.map((f) => (
-          f.type === 'directory'
-            ? <button onClick={() => openDirectory(f.name)}>📁 {f.name}</button>
-            : <span>📄 {f.name}</span>
-        ))}
-      </div>
 
+        {filesLoading && <p className="text-neutral-400 text-sm">Loading...</p>}
+
+        {filesError && <p className="text-red-400 text-sm">{filesError}</p>}
+
+        {!filesLoading && !filesError && files && files.length === 0 && (
+          <p className="text-neutral-400 text-sm">Empty directory</p>
+        )}
+
+        {!filesLoading && !filesError && files && files.length > 0 && (
+          <div>
+            {files.map((f) => {
+              const path = joinPath(currentPath, f.name)
+              const viewable = f.type === 'file' && isViewable(f.name)
+
+              return (
+                <div key={f.name} className="border-b border-neutral-800 py-2 last:border-none">
+                  <div className="flex items-center justify-between">
+                    {f.type === 'directory' && (
+                      <button
+                        onClick={() => openDirectory(f.name)}
+                        className="text-left cursor-pointer hover:underline"
+                      >
+                        📁 {f.name}
+                      </button>
+                    )}
+                    {f.type === 'file' && viewable && (
+                      <button
+                        onClick={() => openFile(f.name)}
+                        className="text-left cursor-pointer hover:underline"
+                      >
+                        📄 {f.name}
+                      </button>
+                    )}
+                    {f.type === 'file' && !viewable && <span>📄 {f.name}</span>}
+
+                    <span className="text-xs text-neutral-500 shrink-0 ml-4">
+                      {f.type === 'file' && formatFileSize(f.size)} · {formatModified(f.modified)}
+                    </span>
+                  </div>
+
+                  {viewingFile === path && (
+                    <div className="mt-2 bg-neutral-950 rounded p-3 max-h-96 overflow-y-auto">
+                      {fileContentLoading && (
+                        <p className="text-neutral-400 text-sm">Loading file...</p>
+                      )}
+                      {fileContentError && (
+                        <p className="text-red-400 text-sm">{fileContentError}</p>
+                      )}
+                      {!fileContentLoading && !fileContentError && fileContent !== null && (
+                        <pre className="text-xs font-mono text-neutral-300 whitespace-pre-wrap">
+                          {fileContent}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
     </div>
   )
 }

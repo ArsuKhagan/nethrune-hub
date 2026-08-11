@@ -256,6 +256,58 @@ async fn list_files(
     Ok(Json(result))
 }
 
+const ALLOWED_TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "md", "json", "yaml", "yml", "toml", "log", "conf", "env",
+];
+const MAX_TEXT_FILE_SIZE: u64 = 1_048_576;
+
+#[derive(Deserialize)]
+struct FileContentQuery {
+    path: String,
+}
+
+#[derive(Serialize)]
+struct FileContent {
+    content: String,
+}
+
+fn is_allowed_text_file(path: &std::path::Path) -> bool {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if file_name == ".env" {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| ALLOWED_TEXT_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+async fn read_file_content(
+    Query(params): Query<FileContentQuery>,
+) -> Result<Json<FileContent>, (StatusCode, String)> {
+    let path = PathBuf::from(&params.path);
+
+    if !path.is_file() {
+        return Err((StatusCode::BAD_REQUEST, "Path is not a file".to_string()));
+    }
+
+    if !is_allowed_text_file(&path) {
+        return Err((StatusCode::BAD_REQUEST, "File type not supported".to_string()));
+    }
+
+    let metadata = std::fs::metadata(&path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if metadata.len() > MAX_TEXT_FILE_SIZE {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "File too large".to_string()));
+    }
+
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(FileContent { content }))
+}
+
 #[tokio::main]
 async fn main() {
     let app = Router::new()
@@ -267,6 +319,7 @@ async fn main() {
         .route("/api/docker/containers/:id/start", post(start_container))
         .route("/api/docker/containers/:id/stop", post(stop_container))
         .route("/api/files", get(list_files))
+        .route("/api/files/content", get(read_file_content))
         .layer(CorsLayer::permissive());
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
