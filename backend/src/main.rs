@@ -1,6 +1,8 @@
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
 use axum::{
-    extract::{Path, Query, Request, State},
-    http::{header, HeaderValue, Method, StatusCode},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -13,15 +15,17 @@ use bollard::query_parameters::{
 };
 use bollard::Docker;
 use futures_util::stream::StreamExt;
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::{Component, Path as FsPath, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use sysinfo::{Disks, System};
+use tokio::sync::Semaphore;
 use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::timeout::TimeoutLayer;
@@ -34,6 +38,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 struct AppState {
     files_root: Option<Arc<PathBuf>>,
+    auth: AuthState,
 }
 
 #[derive(Clone)]
@@ -606,6 +611,273 @@ async fn request_guard(
     next.run(request).await
 }
 
+const SESSION_COOKIE: &str = "nethrune_session";
+const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+const MAX_SESSIONS: usize = 32;
+const MIN_PASSWORD_CHARS: usize = 12;
+const MAX_PASSWORD_LEN: usize = 1024;
+const MAX_LOGIN_BODY: usize = 4096;
+const FREE_LOGIN_ATTEMPTS: u32 = 5;
+const MAX_LOCKOUT_SECS: u64 = 900;
+// Each Argon2 verification allocates ~19 MiB, so only a few may run at once.
+const MAX_PARALLEL_VERIFICATIONS: usize = 2;
+const PUBLIC_PATHS: &[&str] = &["/health", "/api/auth/login", "/api/auth/logout"];
+
+struct Throttle {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+struct AuthInner {
+    password_hash: String,
+    cookie_secure: bool,
+    sessions: Mutex<HashMap<String, Instant>>,
+    throttle: Mutex<Throttle>,
+    verify_slots: Arc<Semaphore>,
+}
+
+/// `inner` is `None` when no password hash is configured (authentication off).
+#[derive(Clone)]
+struct AuthState {
+    inner: Option<Arc<AuthInner>>,
+}
+
+impl AuthState {
+    fn disabled() -> Self {
+        Self { inner: None }
+    }
+
+    fn enabled(password_hash: String, cookie_secure: bool) -> Self {
+        Self {
+            inner: Some(Arc::new(AuthInner {
+                password_hash,
+                cookie_secure,
+                sessions: Mutex::new(HashMap::new()),
+                throttle: Mutex::new(Throttle {
+                    failures: 0,
+                    locked_until: None,
+                }),
+                verify_slots: Arc::new(Semaphore::new(MAX_PARALLEL_VERIFICATIONS)),
+            })),
+        }
+    }
+}
+
+impl AuthInner {
+    fn create_session(&self) -> String {
+        let token = new_session_token();
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.retain(|_, expires| *expires > now);
+        while sessions.len() >= MAX_SESSIONS {
+            let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, expires)| **expires)
+                .map(|(token, _)| token.clone())
+            else {
+                break;
+            };
+            sessions.remove(&oldest);
+        }
+        sessions.insert(token.clone(), now + SESSION_TTL);
+        token
+    }
+
+    fn session_is_valid(&self, token: &str) -> bool {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let expires = sessions.get(token).copied();
+        match expires {
+            Some(expires) if expires > now => true,
+            Some(_) => {
+                sessions.remove(token);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn end_session(&self, token: &str) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.remove(token);
+    }
+
+    fn lockout_remaining(&self) -> Option<Duration> {
+        let throttle = self.throttle.lock().unwrap_or_else(PoisonError::into_inner);
+        throttle
+            .locked_until
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .filter(|remaining| !remaining.is_zero())
+    }
+
+    fn record_failure(&self) {
+        let mut throttle = self.throttle.lock().unwrap_or_else(PoisonError::into_inner);
+        throttle.failures = throttle.failures.saturating_add(1);
+        if throttle.failures >= FREE_LOGIN_ATTEMPTS {
+            let exponent = (throttle.failures - FREE_LOGIN_ATTEMPTS).min(10);
+            let secs = (1u64 << exponent).min(MAX_LOCKOUT_SECS);
+            throttle.locked_until = Some(Instant::now() + Duration::from_secs(secs));
+        }
+    }
+
+    fn reset_failures(&self) {
+        let mut throttle = self.throttle.lock().unwrap_or_else(PoisonError::into_inner);
+        throttle.failures = 0;
+        throttle.locked_until = None;
+    }
+}
+
+fn new_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
+    let salt = SaltString::generate(&mut OsRng);
+    Ok(Argon2::default()
+        .hash_password(password.as_bytes(), &salt)?
+        .to_string())
+}
+
+fn verify_password(password: &str, password_hash: &str) -> bool {
+    PasswordHash::new(password_hash).is_ok_and(|parsed| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok()
+    })
+}
+
+fn hash_from_stdin_text(input: &str) -> Result<String, &'static str> {
+    let password = input.trim_end_matches(['\n', '\r']);
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err("the password must be at least 12 characters long");
+    }
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err("the password is too long");
+    }
+    hash_password(password).map_err(|_| "failed to hash the password")
+}
+
+fn run_hash_password() {
+    let mut input = String::new();
+    if std::io::stdin().read_line(&mut input).is_err() {
+        exit_with("could not read the password from stdin");
+    }
+    match hash_from_stdin_text(&input) {
+        Ok(hash) => println!("{hash}"),
+        Err(message) => exit_with(message),
+    }
+}
+
+fn session_token(headers: &HeaderMap) -> Option<&str> {
+    let prefix = format!("{SESSION_COOKIE}=");
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix(prefix.as_str()))
+        .filter(|token| !token.is_empty())
+}
+
+fn session_cookie(token: &str, max_age_secs: u64, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}{secure}")
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    password: String,
+}
+
+#[derive(Serialize)]
+struct AuthStatus {
+    authenticated: bool,
+}
+
+fn too_many_attempts(retry_after_secs: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after_secs.to_string())],
+        "Too many login attempts",
+    )
+        .into_response()
+}
+
+async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Response {
+    let Some(auth) = state.auth.inner.clone() else {
+        return (StatusCode::NOT_FOUND, "Authentication is not enabled").into_response();
+    };
+    if body.password.len() > MAX_PASSWORD_LEN {
+        return (StatusCode::BAD_REQUEST, "Invalid request").into_response();
+    }
+    if let Some(wait) = auth.lockout_remaining() {
+        return too_many_attempts(wait.as_secs() + 1);
+    }
+    let Ok(permit) = auth.verify_slots.clone().try_acquire_owned() else {
+        return too_many_attempts(1);
+    };
+
+    let password_hash = auth.password_hash.clone();
+    let password = body.password;
+    let valid = tokio::task::spawn_blocking(move || verify_password(&password, &password_hash))
+        .await
+        .unwrap_or(false);
+    drop(permit);
+
+    if !valid {
+        auth.record_failure();
+        eprintln!("failed login attempt");
+        return (StatusCode::UNAUTHORIZED, "Invalid credentials").into_response();
+    }
+
+    auth.reset_failures();
+    let token = auth.create_session();
+    let cookie = session_cookie(&token, SESSION_TTL.as_secs(), auth.cookie_secure);
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(AuthStatus {
+            authenticated: true,
+        }),
+    )
+        .into_response()
+}
+
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(auth) = &state.auth.inner else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    if let Some(token) = session_token(&headers) {
+        auth.end_session(token);
+    }
+    let cookie = session_cookie("", 0, auth.cookie_secure);
+    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
+}
+
+async fn auth_session() -> Json<AuthStatus> {
+    Json(AuthStatus {
+        authenticated: true,
+    })
+}
+
+async fn require_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let Some(auth) = &state.auth.inner else {
+        return next.run(request).await;
+    };
+    if PUBLIC_PATHS.contains(&request.uri().path()) {
+        return next.run(request).await;
+    }
+    let signed_in =
+        session_token(request.headers()).is_some_and(|token| auth.session_is_valid(token));
+    if signed_in {
+        next.run(request).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "Authentication required").into_response()
+    }
+}
+
 fn build_app(state: AppState, guard: GuardConfig) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(
@@ -615,8 +887,10 @@ fn build_app(state: AppState, guard: GuardConfig) -> Router {
                 .filter_map(|origin| origin.parse::<HeaderValue>().ok()),
         ))
         .allow_methods([Method::GET, Method::POST])
-        .allow_headers([header::CONTENT_TYPE]);
+        .allow_headers([header::CONTENT_TYPE])
+        .allow_credentials(true);
 
+    let auth_state = state.clone();
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api/system/info", get(system_info))
@@ -627,7 +901,14 @@ fn build_app(state: AppState, guard: GuardConfig) -> Router {
         .route("/api/docker/containers/:id/stop", post(stop_container))
         .route("/api/files", get(list_files))
         .route("/api/files/content", get(read_file_content))
+        .route(
+            "/api/auth/login",
+            post(login).layer(DefaultBodyLimit::max(MAX_LOGIN_BODY)),
+        )
+        .route("/api/auth/logout", post(logout))
+        .route("/api/auth/session", get(auth_session))
         .with_state(state)
+        .layer(middleware::from_fn_with_state(auth_state, require_auth))
         .layer(middleware::from_fn_with_state(guard, request_guard))
         .layer(cors);
 
@@ -671,6 +952,19 @@ fn exit_with(message: &str) -> ! {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("hash-password") {
+        run_hash_password();
+        return;
+    }
+
+    // Real environment variables win over .env. The error text is not printed:
+    // it can contain the offending line, which may hold the password hash.
+    match dotenvy::from_path(".env") {
+        Ok(()) => {}
+        Err(dotenvy::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => eprintln!("WARNING: could not load .env (check its syntax)"),
+    }
+
     let addr: SocketAddr = std::env::var("NETHRUNE_BIND_ADDR")
         .unwrap_or_else(|_| DEFAULT_BIND_ADDR.to_string())
         .parse()
@@ -685,19 +979,51 @@ async fn main() {
         Ok(raw) if !raw.trim().is_empty() => Some(Arc::new(
             prepare_files_root(&raw).unwrap_or_else(|message| exit_with(message)),
         )),
-        _ => {
-            eprintln!("NETHRUNE_FILES_ROOT is not set: the file browser is disabled");
-            None
+        _ => match prepare_files_root(".") {
+            Ok(root) => {
+                println!("file browser root: {} (current directory)", root.display());
+                Some(Arc::new(root))
+            }
+            Err(message) => {
+                eprintln!("WARNING: file browser disabled: {message}");
+                None
+            }
+        },
+    };
+
+    let auth = match std::env::var("NETHRUNE_ADMIN_PASSWORD_HASH") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let password_hash = raw.trim().to_string();
+            if PasswordHash::new(&password_hash).is_err() {
+                exit_with(
+                    "NETHRUNE_ADMIN_PASSWORD_HASH is not a valid password hash (in .env put it in single quotes)",
+                );
+            }
+            let secure = matches!(
+                std::env::var("NETHRUNE_COOKIE_SECURE").as_deref(),
+                Ok("1") | Ok("true")
+            );
+            AuthState::enabled(password_hash, secure)
         }
+        _ => AuthState::disabled(),
     };
 
     let loopback = addr.ip().is_loopback();
-    if !loopback {
-        eprintln!("WARNING: listening on {addr}; the API has no authentication");
+    match (auth.inner.is_some(), loopback) {
+        (true, true) => println!("authentication is enabled"),
+        (true, false) => eprintln!(
+            "WARNING: listening on {addr}; serve it over HTTPS (reverse proxy), otherwise passwords travel in clear text"
+        ),
+        (false, true) => {
+            eprintln!("WARNING: authentication is disabled (NETHRUNE_ADMIN_PASSWORD_HASH is not set)")
+        }
+        (false, false) => exit_with(
+            "refusing to listen on a non-loopback address without authentication: set NETHRUNE_ADMIN_PASSWORD_HASH",
+        ),
     }
 
     let app = build_app(
-        AppState { files_root },
+        AppState { files_root, auth },
         GuardConfig {
             allowed_origins: Arc::new(allowed_origins),
             check_host: loopback,
@@ -719,6 +1045,7 @@ mod tests {
     use axum::http::{HeaderMap, Request};
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
     use tower::ServiceExt;
 
     const SECRET: &str = "TOP-SECRET-OUTSIDE-ROOT";
@@ -1059,6 +1386,7 @@ mod tests {
         build_app(
             AppState {
                 files_root: root.map(|r| Arc::new(r.to_path_buf())),
+                auth: AuthState::disabled(),
             },
             GuardConfig {
                 allowed_origins: Arc::new(parse_origins(DEFAULT_CORS_ORIGINS)),
@@ -1067,11 +1395,12 @@ mod tests {
         )
     }
 
-    async fn send(
+    async fn send_body(
         app: &Router,
         method: Method,
         uri: &str,
         extra_headers: &[(&str, &str)],
+        payload: &str,
     ) -> (StatusCode, HeaderMap, String) {
         let mut builder = Request::builder().method(method).uri(uri);
         if !extra_headers
@@ -1085,7 +1414,7 @@ mod tests {
         }
         let response = app
             .clone()
-            .oneshot(builder.body(Body::empty()).unwrap())
+            .oneshot(builder.body(Body::from(payload.to_string())).unwrap())
             .await
             .unwrap();
         let status = response.status();
@@ -1094,6 +1423,15 @@ mod tests {
             .await
             .unwrap();
         (status, headers, String::from_utf8_lossy(&body).to_string())
+    }
+
+    async fn send(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        send_body(app, method, uri, extra_headers, "").await
     }
 
     #[tokio::test]
@@ -1379,5 +1717,381 @@ mod tests {
             elapsed < Duration::from_millis(900),
             "queued requests outlived the timeout: {elapsed:?}"
         );
+    }
+
+    const TEST_PASSWORD: &str = "correct horse battery staple";
+    const JSON_HEADER: (&str, &str) = ("content-type", "application/json");
+    const LOGIN_URI: &str = "/api/auth/login";
+
+    fn test_password_hash() -> String {
+        static HASH: OnceLock<String> = OnceLock::new();
+        HASH.get_or_init(|| hash_password(TEST_PASSWORD).unwrap())
+            .clone()
+    }
+
+    fn auth_app(cookie_secure: bool) -> (Router, Arc<AuthInner>) {
+        let auth = AuthState::enabled(test_password_hash(), cookie_secure);
+        let inner = auth.inner.clone().unwrap();
+        let router = build_app(
+            AppState {
+                files_root: None,
+                auth,
+            },
+            GuardConfig {
+                allowed_origins: Arc::new(parse_origins(DEFAULT_CORS_ORIGINS)),
+                check_host: true,
+            },
+        );
+        (router, inner)
+    }
+
+    async fn login_as(app: &Router, password: &str) -> (StatusCode, HeaderMap, String) {
+        let body = format!(r#"{{"password":"{password}"}}"#);
+        send_body(app, Method::POST, LOGIN_URI, &[JSON_HEADER], &body).await
+    }
+
+    fn cookie_pair(headers: &HeaderMap) -> String {
+        let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        set_cookie.split(';').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn passwords_are_hashed_with_argon2id_and_verified() {
+        let hash = test_password_hash();
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(!hash.contains(TEST_PASSWORD));
+        assert!(verify_password(TEST_PASSWORD, &hash));
+        assert!(!verify_password("wrong password!", &hash));
+        assert!(!verify_password("", &hash));
+        assert!(!verify_password(TEST_PASSWORD, "not a hash"));
+        assert!(!verify_password(TEST_PASSWORD, ""));
+        assert_ne!(hash, hash_password(TEST_PASSWORD).unwrap());
+    }
+
+    #[test]
+    fn hash_password_command_enforces_password_rules() {
+        assert!(hash_from_stdin_text("short\n").is_err());
+        assert!(hash_from_stdin_text("\n").is_err());
+        assert!(hash_from_stdin_text(&"a".repeat(MAX_PASSWORD_LEN + 1)).is_err());
+        let hash = hash_from_stdin_text(&format!("{TEST_PASSWORD}\r\n")).unwrap();
+        assert!(verify_password(TEST_PASSWORD, &hash));
+    }
+
+    #[test]
+    fn session_token_is_read_only_from_the_exact_cookie_name() {
+        let headers = |value: &str| {
+            let mut map = HeaderMap::new();
+            map.append(header::COOKIE, HeaderValue::from_str(value).unwrap());
+            map
+        };
+        assert_eq!(session_token(&headers("nethrune_session=abc")), Some("abc"));
+        assert_eq!(
+            session_token(&headers("a=1; nethrune_session=abc; b=2")),
+            Some("abc")
+        );
+        assert_eq!(session_token(&headers("xnethrune_session=abc")), None);
+        assert_eq!(session_token(&headers("nethrune_session=")), None);
+        assert_eq!(session_token(&headers("other=1")), None);
+        assert_eq!(session_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn sessions_are_unique_expire_end_and_are_capped() {
+        let auth = AuthState::enabled("unused".into(), false).inner.unwrap();
+        let tokens: HashSet<String> = (0..50).map(|_| auth.create_session()).collect();
+        assert_eq!(tokens.len(), 50);
+        assert!(tokens.iter().all(|t| t.len() == 64));
+
+        let token = auth.create_session();
+        assert!(auth.session_is_valid(&token));
+        assert!(!auth.session_is_valid(&"0".repeat(64)));
+        auth.end_session(&token);
+        assert!(!auth.session_is_valid(&token));
+
+        let expired = auth.create_session();
+        let past = Instant::now() - Duration::from_secs(1);
+        auth.sessions.lock().unwrap().insert(expired.clone(), past);
+        assert!(!auth.session_is_valid(&expired));
+        assert!(!auth.sessions.lock().unwrap().contains_key(&expired));
+
+        let first = auth.create_session();
+        let newest: Vec<String> = (0..MAX_SESSIONS + 5)
+            .map(|_| auth.create_session())
+            .collect();
+        assert!(auth.sessions.lock().unwrap().len() <= MAX_SESSIONS);
+        assert!(!auth.session_is_valid(&first));
+        assert!(auth.session_is_valid(newest.last().unwrap()));
+    }
+
+    #[test]
+    fn repeated_failures_lock_logins_with_growing_delays() {
+        let auth = AuthState::enabled("unused".into(), false).inner.unwrap();
+        for _ in 0..FREE_LOGIN_ATTEMPTS - 1 {
+            auth.record_failure();
+        }
+        assert!(auth.lockout_remaining().is_none());
+
+        auth.record_failure();
+        assert!(auth.lockout_remaining().unwrap() <= Duration::from_secs(1));
+
+        for _ in 0..30 {
+            auth.record_failure();
+        }
+        let capped = auth.lockout_remaining().unwrap();
+        assert!(capped > Duration::from_secs(600));
+        assert!(capped <= Duration::from_secs(MAX_LOCKOUT_SECS));
+
+        auth.reset_failures();
+        assert!(auth.lockout_remaining().is_none());
+    }
+
+    #[tokio::test]
+    async fn protected_routes_need_a_session_but_health_and_login_do_not() {
+        let (app, _) = auth_app(false);
+        assert_eq!(
+            send(&app, Method::GET, "/health", &[]).await.0,
+            StatusCode::OK
+        );
+
+        for uri in [
+            "/api/system/info",
+            "/api/system/resources",
+            "/api/files?path=/",
+            "/api/files/content?path=/a.txt",
+            "/api/docker/containers",
+            "/api/docker/containers/web/logs",
+            "/api/auth/session",
+            "/nothing/here",
+        ] {
+            let (status, headers, body) = send(&app, Method::GET, uri, &[]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(body, "Authentication required");
+            assert!(headers.get(header::SET_COOKIE).is_none());
+        }
+        for action in ["start", "stop"] {
+            let uri = format!("/api/docker/containers/web/{action}");
+            let (status, _, _) = send(&app, Method::POST, &uri, &[]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_passwords_are_rejected_without_a_cookie() {
+        let (app, _) = auth_app(false);
+        let (status, headers, body) = login_as(&app, "not the password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, "Invalid credentials");
+        assert!(headers.get(header::SET_COOKIE).is_none());
+    }
+
+    #[tokio::test]
+    async fn login_sets_a_strict_http_only_cookie_that_unlocks_the_api() {
+        let (app, _) = auth_app(false);
+        let (status, headers, body) = login_as(&app, TEST_PASSWORD).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, r#"{"authenticated":true}"#);
+
+        let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        for part in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=43200"] {
+            assert!(set_cookie.contains(part), "{set_cookie}");
+        }
+        assert!(!set_cookie.contains("Secure"));
+
+        let pair = cookie_pair(&headers);
+        let token = pair.strip_prefix("nethrune_session=").unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!body.contains(token));
+
+        let with_cookie = [("cookie", pair.as_str())];
+        let session = send(&app, Method::GET, "/api/auth/session", &with_cookie).await;
+        assert_eq!(session.0, StatusCode::OK);
+        let info = send(&app, Method::GET, "/api/system/info", &with_cookie).await;
+        assert_eq!(info.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn secure_flag_is_added_when_configured() {
+        let (app, _) = auth_app(true);
+        let (_, headers, _) = login_as(&app, TEST_PASSWORD).await;
+        let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(set_cookie.ends_with("; Secure"), "{set_cookie}");
+    }
+
+    #[tokio::test]
+    async fn unknown_and_tampered_tokens_are_rejected() {
+        let (app, _) = auth_app(false);
+        let (_, headers, _) = login_as(&app, TEST_PASSWORD).await;
+        let tampered = format!("{}0", cookie_pair(&headers));
+        let forged = format!("nethrune_session={}", "a".repeat(64));
+        for cookie in [
+            tampered.as_str(),
+            forged.as_str(),
+            "nethrune_session=",
+            "other=1",
+        ] {
+            let (status, _, _) = send(
+                &app,
+                Method::GET,
+                "/api/auth/session",
+                &[("cookie", cookie)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{cookie}");
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_ends_the_session_and_clears_the_cookie() {
+        let (app, _) = auth_app(false);
+        let (_, headers, _) = login_as(&app, TEST_PASSWORD).await;
+        let pair = cookie_pair(&headers);
+        let cookie = [("cookie", pair.as_str())];
+
+        let (status, headers, _) = send(&app, Method::POST, "/api/auth/logout", &cookie).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let cleared = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(cleared.contains("Max-Age=0"), "{cleared}");
+
+        let (status, _, _) = send(&app, Method::GET, "/api/auth/session", &cookie).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, _) = send(&app, Method::POST, "/api/auth/logout", &[]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn repeated_failures_lock_login_even_for_the_right_password() {
+        let (app, _) = auth_app(false);
+        for _ in 0..FREE_LOGIN_ATTEMPTS {
+            assert_eq!(
+                login_as(&app, "wrong password").await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let (status, headers, _) = login_as(&app, TEST_PASSWORD).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let retry: u64 = headers
+            .get(header::RETRY_AFTER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(retry >= 1);
+        assert!(headers.get(header::SET_COOKIE).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_successful_login_resets_the_failure_counter() {
+        let (app, _) = auth_app(false);
+        for _ in 0..FREE_LOGIN_ATTEMPTS - 1 {
+            login_as(&app, "wrong password").await;
+        }
+        assert_eq!(login_as(&app, TEST_PASSWORD).await.0, StatusCode::OK);
+        for _ in 0..FREE_LOGIN_ATTEMPTS - 1 {
+            assert_eq!(
+                login_as(&app, "wrong password").await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(login_as(&app, TEST_PASSWORD).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn login_validates_the_request_body() {
+        let (app, _) = auth_app(false);
+        let post = |headers: &'static [(&'static str, &'static str)], body: String| {
+            let app = app.clone();
+            async move {
+                send_body(&app, Method::POST, LOGIN_URI, headers, &body)
+                    .await
+                    .0
+            }
+        };
+
+        let big = format!(r#"{{"password":"{}"}}"#, "a".repeat(10_000));
+        assert_eq!(
+            post(&[JSON_HEADER], big).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            login_as(&app, &"a".repeat(MAX_PASSWORD_LEN + 1)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(&[("content-type", "text/plain")], "x".into()).await,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(
+            post(&[JSON_HEADER], "{}".into()).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            post(&[JSON_HEADER], "not json".into()).await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // None of those counted as failed logins.
+        assert_eq!(login_as(&app, TEST_PASSWORD).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn login_is_refused_while_all_verification_slots_are_busy() {
+        let (app, inner) = auth_app(false);
+        let held = inner
+            .verify_slots
+            .clone()
+            .try_acquire_many_owned(MAX_PARALLEL_VERIFICATIONS as u32)
+            .unwrap();
+        let (status, headers, _) = login_as(&app, TEST_PASSWORD).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.get(header::RETRY_AFTER).is_some());
+
+        drop(held);
+        assert_eq!(login_as(&app, TEST_PASSWORD).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn login_from_a_foreign_origin_is_rejected_before_the_password_is_checked() {
+        let (app, _) = auth_app(false);
+        let body = format!(r#"{{"password":"{TEST_PASSWORD}"}}"#);
+        let headers = [JSON_HEADER, ("origin", "http://evil.example")];
+        let (status, response_headers, _) =
+            send_body(&app, Method::POST, LOGIN_URI, &headers, &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(response_headers.get(header::SET_COOKIE).is_none());
+    }
+
+    #[tokio::test]
+    async fn cors_allows_credentials_for_the_dashboard_origin() {
+        let (app, _) = auth_app(false);
+        let origin = [("origin", "http://localhost:5173")];
+        let (_, headers, _) = send(&app, Method::GET, "/health", &origin).await;
+        assert_eq!(
+            headers.get("access-control-allow-credentials").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            headers.get("access-control-allow-origin").unwrap(),
+            "http://localhost:5173"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_configured_hash_nothing_changes() {
+        let app = app(None);
+        assert_eq!(
+            send(&app, Method::GET, "/api/system/info", &[]).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&app, Method::GET, "/api/auth/session", &[]).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(login_as(&app, TEST_PASSWORD).await.0, StatusCode::NOT_FOUND);
+        let (status, headers, _) = send(&app, Method::POST, "/api/auth/logout", &[]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(headers.get(header::SET_COOKIE).is_none());
     }
 }

@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
 
-const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8080'
+const API_URL = import.meta.env.VITE_API_URL ?? ''
 const REFRESH_INTERVAL_MS = 5000
 const ROOT_PATH = '/'
 const VIEWABLE_EXTENSIONS = ['txt', 'md', 'json', 'yaml', 'yml', 'toml', 'log', 'conf', 'env']
+
+type AuthState = 'checking' | 'required' | 'ok'
 
 interface SystemInfo {
   hostname: string
@@ -91,6 +94,11 @@ function isViewable(name: string): boolean {
 }
 
 function App() {
+  const [auth, setAuth] = useState<AuthState>('checking')
+  const [password, setPassword] = useState('')
+  const [loginError, setLoginError] = useState<string | null>(null)
+  const [loginBusy, setLoginBusy] = useState(false)
+
   const [info, setInfo] = useState<SystemInfo | null>(null)
   const [resources, setResources] = useState<SystemResources | null>(null)
   const [containers, setContainers] = useState<Container[] | null>(null)
@@ -113,11 +121,81 @@ function App() {
   const [fileContentLoading, setFileContentLoading] = useState(false)
   const [fileContentError, setFileContentError] = useState<string | null>(null)
 
+  function resetData() {
+    setInfo(null)
+    setResources(null)
+    setContainers(null)
+    setFiles(null)
+    setExpandedId(null)
+    setLogs(null)
+    setViewingFile(null)
+    setFileContent(null)
+    setActionError({})
+    setCurrentPath(ROOT_PATH)
+  }
+
+  function apiFetch(path: string, init: RequestInit = {}) {
+    return fetch(`${API_URL}${path}`, { ...init, credentials: 'include' }).then((r) => {
+      if (r.status === 401) {
+        resetData()
+        setAuth('required')
+        throw new Error('Unauthorized')
+      }
+      return r
+    })
+  }
+
+  function checkSession() {
+    return fetch(`${API_URL}/api/auth/session`, { credentials: 'include' })
+      .then((r) => {
+        setError(null)
+        setAuth(r.ok ? 'ok' : 'required')
+      })
+      .catch(() => setError('Failed to reach backend'))
+  }
+
+  function handleLogin(event: FormEvent) {
+    event.preventDefault()
+    setLoginBusy(true)
+    setLoginError(null)
+
+    fetch(`${API_URL}/api/auth/login`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    })
+      .then((r) => {
+        if (r.ok) {
+          setPassword('')
+          setAuth('ok')
+        } else if (r.status === 401) {
+          setLoginError('Invalid password')
+        } else if (r.status === 429) {
+          setLoginError('Too many attempts, try again later')
+        } else {
+          setLoginError('Login failed')
+        }
+      })
+      .catch(() => setLoginError('Failed to reach backend'))
+      .finally(() => setLoginBusy(false))
+  }
+
+  function handleLogout() {
+    fetch(`${API_URL}/api/auth/logout`, { method: 'POST', credentials: 'include' })
+      .catch(() => undefined)
+      .finally(() => {
+        resetData()
+        setAuth('checking')
+        checkSession()
+      })
+  }
+
   function fetchDashboard() {
     return Promise.all([
-      fetch(`${API_URL}/api/system/info`).then((r) => r.json()),
-      fetch(`${API_URL}/api/system/resources`).then((r) => r.json()),
-      fetch(`${API_URL}/api/docker/containers`).then((r) => r.json()),
+      apiFetch('/api/system/info').then((r) => r.json()),
+      apiFetch('/api/system/resources').then((r) => r.json()),
+      apiFetch('/api/docker/containers').then((r) => r.json()),
     ])
       .then(([infoData, resourcesData, containersData]) => {
         setInfo(infoData)
@@ -132,7 +210,7 @@ function App() {
     setFilesLoading(true)
     setFilesError(null)
 
-    fetch(`${API_URL}/api/files?path=${encodeURIComponent(path)}`)
+    apiFetch(`/api/files?path=${encodeURIComponent(path)}`)
       .then((r) => {
         if (!r.ok) throw new Error('Failed to load directory')
         return r.json()
@@ -143,16 +221,22 @@ function App() {
   }
 
   useEffect(() => {
-    fetchDashboard()
-    const interval = setInterval(fetchDashboard, REFRESH_INTERVAL_MS)
-    return () => clearInterval(interval)
+    checkSession()
   }, [])
 
   useEffect(() => {
+    if (auth !== 'ok') return
+    fetchDashboard()
+    const interval = setInterval(fetchDashboard, REFRESH_INTERVAL_MS)
+    return () => clearInterval(interval)
+  }, [auth])
+
+  useEffect(() => {
+    if (auth !== 'ok') return
     fetchFiles(currentPath)
     setViewingFile(null)
     setFileContent(null)
-  }, [currentPath])
+  }, [currentPath, auth])
 
   function toggleContainer(id: string) {
     if (expandedId === id) {
@@ -165,7 +249,7 @@ function App() {
     setLogs(null)
     setLogsLoading(true)
 
-    fetch(`${API_URL}/api/docker/containers/${id}/logs`)
+    apiFetch(`/api/docker/containers/${id}/logs`)
       .then((r) => r.json())
       .then((data) => setLogs(data))
       .catch(() => setLogs(['Failed to load logs']))
@@ -180,7 +264,7 @@ function App() {
       return next
     })
 
-    fetch(`${API_URL}/api/docker/containers/${id}/${action}`, { method: 'POST' })
+    apiFetch(`/api/docker/containers/${id}/${action}`, { method: 'POST' })
       .then((r) => {
         if (!r.ok) throw new Error(`Failed to ${action} container`)
         return fetchDashboard()
@@ -213,7 +297,7 @@ function App() {
     setFileContentError(null)
     setFileContentLoading(true)
 
-    fetch(`${API_URL}/api/files/content?path=${encodeURIComponent(path)}`)
+    apiFetch(`/api/files/content?path=${encodeURIComponent(path)}`)
       .then((r) => {
         if (!r.ok) throw new Error('Failed to load file')
         return r.json()
@@ -223,9 +307,48 @@ function App() {
       .finally(() => setFileContentLoading(false))
   }
 
+  if (auth !== 'ok') {
+    return (
+      <div className="min-h-screen bg-neutral-950 text-neutral-100 flex items-center justify-center p-8">
+        {auth === 'checking' ? (
+          <p className={error ? 'text-red-400' : 'text-neutral-400'}>{error ?? 'Loading...'}</p>
+        ) : (
+          <form onSubmit={handleLogin} className="bg-neutral-900 rounded-lg p-6 w-full max-w-sm">
+            <h1 className="text-xl font-semibold mb-4">Nethrune Hub</h1>
+            <input
+              type="password"
+              autoFocus
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Password"
+              className="w-full px-3 py-2 mb-3 rounded bg-neutral-800 border border-neutral-700 focus:outline-none focus:border-neutral-500"
+            />
+            {loginError && <p className="text-red-400 text-sm mb-3">{loginError}</p>}
+            <button
+              type="submit"
+              disabled={loginBusy || password === ''}
+              className="w-full px-3 py-2 rounded bg-green-700 hover:bg-green-600 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {loginBusy ? '...' : 'Sign in'}
+            </button>
+          </form>
+        )}
+      </div>
+    )
+  }
+
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 p-8">
-      <h1 className="text-2xl font-semibold mb-6">Nethrune Hub</h1>
+      <div className="flex items-center justify-between mb-6">
+        <h1 className="text-2xl font-semibold">Nethrune Hub</h1>
+        <button
+          onClick={handleLogout}
+          className="px-3 py-1 text-sm rounded bg-neutral-700 hover:bg-neutral-600"
+        >
+          Sign out
+        </button>
+      </div>
 
       {error && <p className="text-red-400">{error}</p>}
 
